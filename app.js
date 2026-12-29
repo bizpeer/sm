@@ -1,4 +1,5 @@
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const session = require('express-session');
 const fs = require('fs');
@@ -8,6 +9,22 @@ const app = express();
 
 const PORT = process.env.PORT || 3000;
 const DATA_PATH = path.join(__dirname, 'data', 'inquiries.json');
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function safeEqual(a, b) {
+    const bufA = Buffer.from(String(a ?? ''), 'utf8');
+    const bufB = Buffer.from(String(b ?? ''), 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
 
 // Nodemailer Transporter Setup
 const transporter = nodemailer.createTransport({
@@ -23,9 +40,15 @@ app.set('view engine', 'ejs');
 app.use(express.static('public'));
 app.use(express.urlencoded({ extended: true }));
 app.use(session({
-    secret: 'sm-natural-stone-secret-2026',
+    secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
     resave: false,
-    saveUninitialized: true
+    saveUninitialized: false,
+    cookie: {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        maxAge: 1000 * 60 * 60 * 4
+    }
 }));
 
 // Set default baseUrl for EJS
@@ -57,19 +80,23 @@ app.post('/api/inquiry', async (req, res) => {
 
     // 이메일 알림 전송
     if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
+        const safeName = escapeHtml(name);
+        const safeContact = escapeHtml(contact);
+        const safeProduct = escapeHtml(product || '선택 안됨');
+        const safeMessage = escapeHtml(message);
         const mailOptions = {
             from: process.env.EMAIL_USER,
-            to: 'jjssjw88@gmail.com',
-            subject: `[SM 자연석] 새로운 문의가 접수되었습니다 - ${name}님`,
+            to: process.env.ADMIN_NOTIFY_EMAIL || 'jjssjw88@gmail.com',
+            subject: `[SM 자연석] 새로운 문의가 접수되었습니다 - ${String(name ?? '').replace(/[\r\n]/g, '')}님`,
             html: `
                 <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #ddd; border-radius: 5px;">
                     <h2 style="color: #333; border-bottom: 2px solid #5a5a5a; padding-bottom: 10px;">새로운 문의가 접수되었습니다.</h2>
-                    <p style="margin: 10px 0;"><strong>이름:</strong> ${name}</p>
-                    <p style="margin: 10px 0;"><strong>연락처:</strong> ${contact}</p>
-                    <p style="margin: 10px 0;"><strong>관심 상품:</strong> ${product || '선택 안됨'}</p>
+                    <p style="margin: 10px 0;"><strong>이름:</strong> ${safeName}</p>
+                    <p style="margin: 10px 0;"><strong>연락처:</strong> ${safeContact}</p>
+                    <p style="margin: 10px 0;"><strong>관심 상품:</strong> ${safeProduct}</p>
                     <hr style="border: 0; border-top: 1px solid #eee; margin: 20px 0;"/>
                     <p style="margin: 10px 0;"><strong>문의 내용:</strong></p>
-                    <div style="background-color: #f9f9f9; padding: 15px; border-radius: 5px; white-space: pre-wrap;">${message}</div>
+                    <div style="background-color: #f9f9f9; padding: 15px; border-radius: 5px; white-space: pre-wrap;">${safeMessage}</div>
                 </div>
             `
         };
@@ -93,12 +120,20 @@ app.get('/admin', (req, res) => {
     res.render('admin/login');
 });
 
-// Admin: Auth Logic
+// Admin: Auth Logic (Environment-variable backed, constant-time comparison)
 app.post('/admin/login', (req, res) => {
+    const adminId = process.env.ADMIN_ID;
+    const adminPassword = process.env.ADMIN_PASSWORD;
+    if (!adminId || !adminPassword) {
+        return res.status(503).render('admin/login', { error: '관리자 인증 환경 변수가 설정되지 않았습니다.' });
+    }
     const { id, password } = req.body;
-    if (id === 'jjssjw' && password === 'sang@4478') {
-        req.session.isAdmin = true;
-        res.redirect('/admin/dashboard');
+    if (safeEqual(id, adminId) && safeEqual(password, adminPassword)) {
+        req.session.regenerate((err) => {
+            if (err) return res.status(500).render('admin/login', { error: '세션 생성 중 오류가 발생했습니다.' });
+            req.session.isAdmin = true;
+            res.redirect('/admin/dashboard');
+        });
     } else {
         res.render('admin/login', { error: 'ID 또는 비밀번호가 틀렸습니다.' });
     }
